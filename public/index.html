@@ -1,0 +1,34 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><title>ClaimBridge — Auditable Aid on Stellar</title>
+<style>body{font-family:system-ui;max-width:860px;margin:40px auto;padding:0 16px;background:#0b1020;color:#e8ecf8}button{background:#f5c518;border:0;padding:10px 18px;border-radius:8px;font-weight:700;cursor:pointer;margin:4px 4px 4px 0}textarea{width:100%;background:#141b33;color:#e8ecf8;border:1px solid #2a355c;border-radius:8px;padding:10px}pre{background:#141b33;padding:14px;border-radius:8px;overflow:auto;font-size:13px}a{color:#8ab4ff}.card{background:#141b33;border-radius:10px;padding:14px;margin:10px 0;display:flex;gap:16px;align-items:center}.card img{background:#fff;border-radius:8px}</style></head>
+<body><h1>🌉 ClaimBridge</h1>
+<p>NGOs issue aid as <b>time-bound claimable balances</b> on Stellar. Each recipient gets a shareable claim link + QR code; unclaimed aid returns to the donor after the deadline. Every step is publicly auditable.</p>
+<h3>Recipients (CSV: name, amount XLM, deadline seconds)</h3>
+<textarea id="csv" rows="4">name,amount,deadlineSec
+Amina,25,3600
+Boris,25,3600
+Chen,25,3600</textarea>
+<button id="create">Issue aid pool from CSV (testnet)</button>
+<div id="cards"></div>
+<pre id="out">Ready.</pre>
+<script>
+let poolId;
+const out=document.getElementById('out');
+const show=o=>out.textContent=JSON.stringify(o,null,2);
+document.getElementById('create').onclick=async()=>{
+ out.textContent='Issuing claimable balances on Stellar testnet…';
+ const r=await fetch('/api/pool/csv',{method:'POST',headers:{'content-type':'text/csv'},body:document.getElementById('csv').value});
+ const d=await r.json(); poolId=d.poolId; show({poolId:d.poolId,txHash:d.txHash,donor:d.donor});
+ document.getElementById('cards').innerHTML=(d.recipients||[]).map(x=>`
+  <div class="card"><img src="${x.qrDataUrl}" width="110" height="110" alt="QR claim link">
+  <div><b>${x.name}</b> — ${x.amount} XLM, claim within ${x.deadlineSec}s<br>
+  <a href="${x.claimUrl}">${x.claimUrl}</a><br>
+  <button onclick="act('claim',${x.index})">Recipient claims</button>
+  <button onclick="act('reclaim',${x.index})">Donor reclaims (after expiry)</button></div></div>`).join('')
+  + (poolId?`<p>Audit export: <a href="/api/pool/${poolId}/export?format=csv">CSV</a> · <a href="/api/pool/${poolId}/export">JSON</a> · <a href="/api/pool/${poolId}">live audit</a></p>`:'');
+};
+async function act(kind,index){
+ out.textContent=kind+'ing…';
+ const r=await fetch(`/api/pool/${poolId}/${kind}`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({index})});
+ show(await r.json());
+}
+</script></body></html>
