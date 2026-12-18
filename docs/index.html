@@ -1,0 +1,168 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ClaimBridge — Auditable Aid on Stellar</title>
+<style>body{font-family:system-ui;max-width:860px;margin:40px auto;padding:0 16px;background:#0b1020;color:#e8ecf8}button{background:#f5c518;border:0;padding:10px 18px;border-radius:8px;font-weight:700;cursor:pointer;margin:4px 4px 4px 0}textarea{width:100%;box-sizing:border-box;background:#141b33;color:#e8ecf8;border:1px solid #2a355c;border-radius:8px;padding:10px}pre{background:#141b33;padding:14px;border-radius:8px;overflow:auto;font-size:13px;white-space:pre-wrap;word-break:break-all}a{color:#8ab4ff}.card{background:#141b33;border-radius:10px;padding:14px;margin:10px 0;display:flex;gap:16px;align-items:center;flex-wrap:wrap}.card .qr{background:#fff;border-radius:8px;padding:6px;width:110px;height:110px}.note{color:#aab4d4;font-size:14px}</style>
+<script src="https://cdn.jsdelivr.net/npm/@stellar/stellar-sdk@17.5.0/dist/stellar-sdk.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/qrcodejs@1.0.0/qrcode.min.js"></script>
+</head><body>
+<h1>🌉 ClaimBridge</h1>
+<p>NGOs issue aid as <b>time-bound claimable balances</b> on Stellar. Each recipient gets a shareable claim link + QR code; unclaimed aid becomes reclaimable by the donor after the deadline. Every step is a public, auditable Stellar transaction.</p>
+<p class="note">Live demo on <b>Stellar testnet</b> — runs entirely in your browser with ephemeral, Friendbot-funded demo wallets. No real funds. Demo keys are kept only in this browser's local storage so claim links open here; on mainnet recipients claim with their own wallet and no key ever leaves their device.</p>
+<div id="app"></div>
+<pre id="out">Ready.</pre>
+<p class="note">Source: <a href="https://github.com/twylnggyx-code/claimbridge">github.com/twylnggyx-code/claimbridge</a> · Built from scratch for Stellar Hacks: Full Orbit.</p>
+<script>
+const S = window.StellarSdk;
+const server = new S.Horizon.Server('https://horizon-testnet.stellar.org');
+const NETWORK = S.Networks.TESTNET;
+const out = document.getElementById('out');
+const show = o => out.textContent = typeof o === 'string' ? o : JSON.stringify(o, null, 2);
+const esc = s => String(s).replace(/[<>&"]/g, c => ({'<':'&lt;','>':'&gt;','&':'&amp;','"':'&quot;'}[c]));
+const loadPools = () => { try { return JSON.parse(localStorage.getItem('claimbridge-pools') || '{}'); } catch { return {}; } };
+const savePool = p => { const all = loadPools(); all[p.id] = p; localStorage.setItem('claimbridge-pools', JSON.stringify(all)); };
+
+async function friendbot(pub) {
+  const r = await fetch('https://friendbot.stellar.org?addr=' + encodeURIComponent(pub));
+  if (!r.ok) throw new Error('friendbot failed for ' + pub.slice(0, 8));
+}
+async function submit(secret, ops, memo) {
+  const kp = S.Keypair.fromSecret(secret);
+  const acct = await server.loadAccount(kp.publicKey());
+  const txb = new S.TransactionBuilder(acct, { fee: S.BASE_FEE, networkPassphrase: NETWORK });
+  ops.forEach(op => txb.addOperation(op));
+  if (memo) txb.addMemo(S.Memo.text(memo.slice(0, 28)));
+  const tx = txb.setTimeout(60).build();
+  tx.sign(kp);
+  return server.submitTransaction(tx);
+}
+function parseCsv(text) {
+  const lines = String(text).trim().split(/\r?\n/).filter(l => l.trim());
+  if (!lines.length) throw new Error('empty CSV');
+  const head = lines[0].split(',').map(h => h.trim().toLowerCase());
+  const rows = head.includes('amount') ? lines.slice(1) : lines;
+  const col = n => head.indexOf(n);
+  if (rows.length > 50) throw new Error('max 50 recipients per pool');
+  return rows.map((line, i) => {
+    const c = line.split(',').map(x => x.trim());
+    const amount = Number(c[col('amount') >= 0 ? col('amount') : 1]);
+    const deadlineSec = Number(c[col('deadlinesec') >= 0 ? col('deadlinesec') : 2]) || 3600;
+    const name = (col('name') >= 0 ? c[col('name')] : c[0]) || ('recipient-' + (i + 1));
+    if (!Number.isFinite(amount) || amount <= 0) throw new Error('CSV row ' + (i + 1) + ': amount must be > 0');
+    if (!Number.isInteger(deadlineSec) || deadlineSec < 5) throw new Error('CSV row ' + (i + 1) + ': deadlineSec must be an integer >= 5');
+    return { name, amount, deadlineSec };
+  });
+}
+async function createPool(specs) {
+  const donor = S.Keypair.random();
+  await friendbot(donor.publicKey());
+  const recipients = specs.map(sp => { const kp = S.Keypair.random();
+    return { ...sp, address: kp.publicKey(), secret: kp.secret(), balanceId: null, status: 'issued', claimTx: null, reclaimTx: null }; });
+  const ops = recipients.map(r => S.Operation.createClaimableBalance({
+    asset: S.Asset.native(), amount: String(r.amount),
+    claimants: [
+      new S.Claimant(r.address, S.Claimant.predicateBeforeRelativeTime(String(r.deadlineSec))),
+      new S.Claimant(donor.publicKey(), S.Claimant.predicateNot(S.Claimant.predicateBeforeRelativeTime(String(r.deadlineSec)))),
+    ] }));
+  const tx = await submit(donor.secret(), ops, 'ClaimBridge aid pool');
+  const effects = await server.effects().forTransaction(tx.hash).limit(100).call();
+  const created = effects.records.filter(e => e.type === 'claimable_balance_created');
+  recipients.forEach((r, i) => { r.balanceId = created[i] && created[i].balance_id; });
+  const pool = { id: tx.hash.slice(0, 12), txHash: tx.hash, donor: donor.publicKey(),
+    donorSecret: donor.secret(), createdAt: new Date().toISOString(), recipients };
+  savePool(pool);
+  return pool;
+}
+async function claim(pool, index) {
+  const r = pool.recipients[index];
+  if (!r || r.status !== 'issued') throw new Error('nothing to claim');
+  await friendbot(r.address);
+  const tx = await submit(r.secret, [S.Operation.claimClaimableBalance({ balanceId: r.balanceId })], 'ClaimBridge claim');
+  r.status = 'claimed'; r.claimTx = tx.hash; savePool(pool);
+  const acct = await server.loadAccount(r.address);
+  return { txHash: tx.hash, recipient: r.address, balance: acct.balances[0].balance,
+    explorer: 'https://stellar.expert/explorer/testnet/tx/' + tx.hash };
+}
+async function reclaim(pool, index) {
+  const r = pool.recipients[index];
+  if (!r || r.status !== 'issued') throw new Error('nothing to reclaim');
+  const tx = await submit(pool.donorSecret, [S.Operation.claimClaimableBalance({ balanceId: r.balanceId })], 'ClaimBridge reclaim');
+  r.status = 'reclaimed'; r.reclaimTx = tx.hash; savePool(pool);
+  return { txHash: tx.hash, donor: pool.donor, amount: r.amount, status: r.status,
+    explorer: 'https://stellar.expert/explorer/testnet/tx/' + tx.hash };
+}
+function auditRows(pool) {
+  return pool.recipients.map((r, i) => ({ poolId: pool.id, index: i, name: r.name, address: r.address,
+    amountXLM: r.amount, deadlineSec: r.deadlineSec, balanceId: r.balanceId, status: r.status,
+    issueTx: pool.txHash, claimTx: r.claimTx || '', reclaimTx: r.reclaimTx || '' }));
+}
+function download(name, text, type) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([text], { type })); a.download = name; a.click();
+  URL.revokeObjectURL(a.href);
+}
+const claimUrl = (pool, i) => location.origin + location.pathname + '#/claim/' + pool.id + '/' + i;
+
+async function renderPool(pool) {
+  const cards = pool.recipients.map((r, i) => {
+    const url = claimUrl(pool, i);
+    return '<div class="card"><div class="qr" id="qr-' + i + '"></div>' +
+      '<div><b>' + esc(r.name) + '</b> — ' + r.amount + ' XLM, claim within ' + r.deadlineSec + 's · status: ' + esc(r.status) + '<br>' +
+      '<a href="' + esc(url) + '">' + esc(url) + '</a><br>' +
+      '<button data-act="claim" data-i="' + i + '">Recipient claims</button>' +
+      '<button data-act="reclaim" data-i="' + i + '">Donor reclaims (after expiry)</button></div></div>';
+  });
+  document.getElementById('cards').innerHTML = cards.join('') +
+    '<p>Audit export: <button id="dl-csv">CSV</button> <button id="dl-json">JSON</button> ' +
+    '· <a target="_blank" href="https://stellar.expert/explorer/testnet/tx/' + pool.txHash + '">issue tx on explorer</a></p>';
+  pool.recipients.forEach((r, i) => new QRCode(document.getElementById('qr-' + i), { text: claimUrl(pool, i), width: 110, height: 110 }));
+  document.querySelectorAll('[data-act]').forEach(b => b.onclick = async () => {
+    show(b.dataset.act + 'ing…');
+    try { show(await (b.dataset.act === 'claim' ? claim(pool, +b.dataset.i) : reclaim(pool, +b.dataset.i))); }
+    catch (e) { show('Error: ' + (e.response?.data?.extras?.result_codes?.operations?.join(',') || e.message)); }
+    renderPool(pool);
+  });
+  document.getElementById('dl-csv').onclick = () => {
+    const rows = auditRows(pool), head = Object.keys(rows[0]);
+    const q = v => '"' + String(v).replace(/"/g, '""') + '"';
+    download('claimbridge-' + pool.id + '.csv', [head.join(','), ...rows.map(r => head.map(h => q(r[h])).join(','))].join('\n'), 'text/csv');
+  };
+  document.getElementById('dl-json').onclick = () =>
+    download('claimbridge-' + pool.id + '.json', JSON.stringify({ poolId: pool.id, exportedAt: new Date().toISOString(), rows: auditRows(pool) }, null, 2), 'application/json');
+}
+
+function renderHome() {
+  document.getElementById('app').innerHTML =
+    '<h3>Recipients (CSV: name, amount XLM, deadline seconds)</h3>' +
+    '<textarea id="csv" rows="4">name,amount,deadlineSec\nAmina,25,3600\nBoris,25,3600\nChen,25,3600</textarea>' +
+    '<button id="create">Issue aid pool from CSV (testnet)</button><div id="cards"></div>';
+  document.getElementById('create').onclick = async () => {
+    show('Issuing claimable balances on Stellar testnet…');
+    try {
+      const pool = await createPool(parseCsv(document.getElementById('csv').value));
+      show({ poolId: pool.id, txHash: pool.txHash, donor: pool.donor,
+        explorer: 'https://stellar.expert/explorer/testnet/tx/' + pool.txHash });
+      await renderPool(pool);
+    } catch (e) { show('Error: ' + e.message); }
+  };
+}
+function renderClaim(id, index) {
+  const pool = loadPools()[id], r = pool && pool.recipients[index];
+  if (!r) { document.getElementById('app').innerHTML =
+    '<p>Claim link not found in this browser. In this demo, open the link in the browser that issued the pool (demo keys never leave it). On mainnet, any Stellar wallet can claim the balance below from the public ledger.</p><p><a href="#/">← Issue a pool</a></p>';
+    return; }
+  document.getElementById('app').innerHTML =
+    '<h2>Claim your aid</h2><p><b>' + r.amount + ' XLM</b> of aid is reserved for <b>' + esc(r.name) + '</b> on Stellar testnet.</p>' +
+    '<p>Balance ID: <code>' + esc(r.balanceId) + '</code><br>Claim within ' + r.deadlineSec + 's of issuance; after that the donor can reclaim it on-chain. Status: ' + esc(r.status) + '</p>' +
+    '<button id="b">Claim now (demo wallet)</button><p><a href="#/">← Issue a pool</a></p>';
+  document.getElementById('b').onclick = async () => {
+    show('Claiming…');
+    try { show(await claim(pool, index)); } catch (e) { show('Error: ' + e.message); }
+  };
+}
+function route() {
+  const m = location.hash.match(/^#\/claim\/([^/]+)\/(\d+)$/);
+  if (m) renderClaim(m[1], +m[2]); else renderHome();
+}
+window.addEventListener('hashchange', route);
+route();
+</script></body></html>
